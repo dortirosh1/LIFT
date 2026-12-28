@@ -126,6 +126,7 @@ python scripts/launch.py lift-135m --phase 2
 python evaluation/ppl.py --model runs/lift-135m/seed6198/phase2/latest-unsharded --mode own none
 ```
 
+Runs log to W&B (project `lift`); `WANDB_MODE=offline` keeps the logs local.
 `--gpus` and `--mb` adapt a run to your hardware; the global batch stays fixed. `--seed 6199` and `--seed 6200`
 give the seed replicates. `--teacher PATH` uses a teacher you trained yourself (e.g. `launch.py teacher-135m-29.6b`).
 To continue from our checkpoints instead, see

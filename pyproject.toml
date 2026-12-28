@@ -54,7 +54,7 @@ eval = [
     "smart-open==7.5.0",
     "tenacity==9.1.4",
 ]
-dev = ["ruff", "pytest"]
+dev = ["ruff==0.14.7", "pytest"]
 
 [project.urls]
 Homepage = "https://github.com/dortirosh1/LIFT"
@@ -75,6 +75,9 @@ include = ["olmo*", "olmo_data*"]
 
 [tool.ruff]
 line-length = 115
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401", "F403"]

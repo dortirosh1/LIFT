@@ -27,6 +27,7 @@ import argparse
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -169,13 +170,11 @@ def build_phase(
             )
             load = grafted
 
-    args = {
-        "run_name": f"{name}-seed{seed}-phase{phase}",
-        "wandb.name": f"{name}-seed{seed}-phase{phase}",
-        "save_folder": str(out),
-        "save_overwrite": "true",
-        "seed": str(seed),
-    }
+    base = yaml.safe_load(config.read_text())
+    args = {"run_name": f"{name}-seed{seed}-phase{phase}"}
+    if base.get("wandb"):  # a config with `wandb: null` (configs/smoke.yaml) stays off W&B
+        args["wandb.name"] = args["run_name"]
+    args.update({"save_folder": str(out), "save_overwrite": "true", "seed": str(seed)})
     if ph["script"] == "lift":
         if run.get("teacher"):
             args["state_config.teacher_model_name"] = teacher or hub_teacher(
@@ -188,9 +187,7 @@ def build_phase(
         args["load_path"] = str(load)
     args = apply_sets(args, list(sets))
 
-    global_batch = int(
-        args.get("global_train_batch_size") or yaml.safe_load(config.read_text())["global_train_batch_size"]
-    )
+    global_batch = int(args.get("global_train_batch_size") or base["global_train_batch_size"])
     micro = pick_microbatch(mb or ph["microbatch"], global_batch, gpus)
     args["device_train_microbatch_size"] = str(micro)
     if ph["script"] == "lift" and run.get("teacher"):
@@ -276,8 +273,15 @@ def main() -> int:
                     subprocess.run(c, check=True)
             if p["load"] is not None and not Path(p["load"]).exists():
                 sys.exit(f"{p['load']} does not exist: run the phase or run it branches from first")
-            subprocess.run(p["cmd"], check=True, cwd=ROOT, env={**os.environ, **p["env"]})
+            subprocess.run(resolve_torchrun(p["cmd"]), check=True, cwd=ROOT, env={**os.environ, **p["env"]})
     return 0
+
+
+def resolve_torchrun(cmd: list[str]) -> list[str]:
+    """Use the torchrun of this Python's environment when none is on PATH (e.g. python run by full path)."""
+    if cmd and cmd[0] == "torchrun" and shutil.which("torchrun") is None:
+        return [str(Path(sys.executable).with_name("torchrun")), *cmd[1:]]
+    return cmd
 
 
 if __name__ == "__main__":
