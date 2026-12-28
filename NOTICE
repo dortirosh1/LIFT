@@ -1,0 +1,11 @@
+LIFT: Latent Information Feedback Transformers
+Copyright 2026 Dor Tirosh, Ido Amos, Mor Geva
+
+This product includes software developed at the Allen Institute for AI
+(OLMo, https://github.com/allenai/OLMo), licensed under the Apache License 2.0.
+
+Modifications to OLMo in this repository: the LIFT model (olmo/state_vector_model.py,
+olmo/vsv.py, olmo/candidate_attention.py), its trainer and losses (olmo/state_vector_trainer.py),
+the teacher wrapper (olmo/teacher_model.py, olmo/teacher_engine.py), the LIFT data collator
+(olmo/data/state_vector_collator.py), a warmup-stable-decay scheduler and checkpointing fixes
+(olmo/optim.py, olmo/checkpoint.py, olmo/train.py), and the training and evaluation scripts.

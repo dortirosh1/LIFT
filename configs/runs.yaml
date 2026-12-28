@@ -1,0 +1,1642 @@
+# Every training run of the paper, as scripts/launch.py runs it.
+#
+#   python scripts/launch.py --list                # the runs
+#   python scripts/launch.py lift-135m --dry-run   # the exact commands of one run
+#
+# A run is a list of phases; each phase is one torchrun of scripts/train_lift.py (script: lift) or
+# scripts/train_plain.py (script: plain) on the size's base config, with `flags` as --key=value overrides.
+# Phase 1 starts from scratch, or from `branch_from`: another run's unsharded checkpoint at a step,
+# trainer state included, so the data order and the LR schedule continue (`graft: true` first converts a
+# Transformer checkpoint into a LIFT one with scripts/graft_plain_into_lift.py). Each later phase resumes
+# the previous phase's final checkpoint. For a LIFT run, phase 1 is the teacher-fed trunk and phase 2 the
+# last 10% of tokens: the LR anneal and the adaptation phase.
+#
+# `teacher` names an entry of `teachers`; launch.py downloads it before training (or use --teacher PATH).
+# `codebook` is a file in codebooks/: the 8-bit quantization levels of that teacher's top-k log-ratios.
+# `seeds` are the seeds the paper trained; each is an independent run with the same flags.
+# `microbatch` is the per-GPU microbatch the paper used; it only sets the gradient accumulation (the
+# global batch is fixed by the base config), and launch.py lowers it when it does not divide the batch.
+# The flag sets below are YAML anchors; a phase merges them (`<<:`) and states what differs after them.
+
+sizes:
+  135m: base/135m.yaml
+  350m: base/350m.yaml
+  1b: base/1b.yaml
+
+env:
+  default: &alloc_env
+    OMP_NUM_THREADS: 8
+    PYTORCH_ALLOC_CONF: expandable_segments:True
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+
+flagsets:
+  fast_path: &fast_path  # compiled model, fused cross-entropy, no activation checkpointing
+    compile.mode: default
+    compile.fullgraph: false
+    activation_checkpointing: null
+    speed_monitor.window_size: 20
+    fused_loss: true
+  checkpointing: &checkpointing  # sharded every 500 steps (resume only), unsharded kept forever
+    save_interval: 500
+    save_num_checkpoints_to_keep: 2
+    save_num_unsharded_checkpoints_to_keep: -1
+  anneal_shape: &anneal_shape  # the WSD anneal: to 10% of the peak LR, inverse-proportional shape
+    scheduler.alpha_f: 0.1
+    scheduler.decay_shape: inv_prop
+  lift_channel: &lift_channel  # the LIFT input channel: the teacher's top-1024 at T=1.5 through the student's embeddings
+    state_config.state_source: teacher_probs
+    state_config.vsv_embedding_mode: wte
+    state_config.vsv_top_k: 1024
+    state_config.vsv_temperature: 1.5
+    state_config.vsv_embed_scatter_matmul: true
+    state_config.vsv_topk_select_bf16: true
+    state_config.vsv_coverage_mode: first_chunk
+    state_config.teacher_clone_logits: false
+    state_config.swiglu_fusion: true
+    state_config.compile_teacher: true
+  kd_regularizer: &kd_regularizer  # forward KL to the teacher on the same top-1024, lambda 1.5
+    state_config.vsv_kd_form: aggtail
+    state_config.vsv_kd_top_k: 1024
+    state_config.kd_temperature: 1.5
+    state_config.vsv_kd_lambda: 1.5
+  prefix_dummy: &prefix_dummy  # prefix augmentation: with p=0.5 a prefix of length ~ U[0, seq_len] sees a dummy state
+    state_config.vsv_dummy_enable: true
+    state_config.vsv_dummy_strategy: prefix
+    state_config.vsv_dummy_mode: vector
+    state_config.vsv_dummy_kmax_frac: 1.0
+    state_config.vsv_dummy_prob: 0.5
+  adaptation_remask: &adaptation_remask  # the adaptation phase: self-feed with a re-masked prefix, loss on the last pass
+    state_config.vsv_selffeed_schedule: full_then_remask
+    state_config.vsv_dummy_pass_probs: 0,0.5,0.5
+    state_config.vsv_dummy_loss_all_passes: false
+  trunk_one_pass: &trunk_one_pass  # trunk: one teacher-fed pass
+    state_config.vsv_dummy_pass_probs: 1.0
+  codebook_8bit: &codebook_8bit  # teacher log-ratios snapped to a 256-level codebook (the run's `codebook`)
+    state_config.vsv_quant_levels: 256
+
+teachers:
+  # Downloaded from the Hugging Face Hub before training. `trained_by` is the registry run (and step)
+  # that produced it; pass that checkpoint with --teacher to use a teacher you trained yourself.
+  135M-13.4B:
+    hub: {repo: dorti/LIFT-baselines, revision: main, subfolder: 135M/transformer-token-matched/seed6198}
+    trained_by: {run: transformer-135m, phase: 1, step: 12604}
+  135M-29.6B:
+    hub: {repo: dorti/LIFT-baselines, revision: main, subfolder: teachers/135M-29.6B}
+    trained_by: {run: teacher-135m-29.6b, phase: 1, step: 27778}
+  135M-6.7B:
+    hub: {repo: dorti/LIFT-baselines, revision: main, subfolder: teachers/135M-6.7B}
+    trained_by: {run: transformer-135m, phase: 1, step: 6300}
+  1B-111.8B:
+    hub: {repo: dorti/LIFT-baselines, revision: main, subfolder: teachers/1B-111.8B}
+    trained_by: {run: teacher-1b-111.8b, phase: 1, step: 53333}
+  1B-222.2B:
+    hub: {repo: dorti/LIFT-baselines, revision: main, subfolder: teachers/1B-222.2B}
+    trained_by: {run: teacher-1b-222.2b, phase: 1, step: 105963}
+  350M-38.4B:
+    hub: {repo: dorti/LIFT-baselines, revision: main, subfolder: teachers/350M-38.4B}
+    trained_by: {run: teacher-350m-38.4b, phase: 1, step: 36667}
+  350M-77.8B:
+    hub: {repo: dorti/LIFT-baselines, revision: main, subfolder: teachers/350M-77.8B}
+    trained_by: {run: teacher-350m-77.8b, phase: 1, step: 74174}
+  OLMo-2-1B-4001B:
+    hub: {repo: allenai/OLMo-2-0425-1B, revision: stage1-step1907359-tokens4001B}
+  OLMo-2-7B-701B:
+    hub: {repo: allenai/OLMo-2-1124-7B, revision: stage1-step167000-tokens701B}
+
+runs:
+  lift-135m:
+    paper: Table 1; Table 2; Figure 3b; Table 13
+    note: 'The LIFT recipe: a teacher-fed trunk to 4.5x Chinchilla, then the adaptation phase.'
+    size: 135m
+    kind: lift
+    teacher: 135M-29.6B
+    codebook: cb_k1024_q8_t135m27b.npy
+    seeds: [6198, 6199, 6200]
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 0 -> 11,343 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 12079841280T
+          stop_at: 11343
+          save_interval_unsharded: 630
+      # phase 2: steps 11,343 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  lift-135m-43b:
+    paper: Table 2; Figure 5
+    size: 135m
+    kind: lift
+    teacher: 135M-29.6B
+    codebook: cb_k1024_q8_t135m27b.npy
+    seeds: [6198, 6199, 6200]
+    branch_from: {run: lift-135m-29.6b, phase: 1, step: 25000}
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 25,000 -> 36,344 (9.92x -> 14.42x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          scheduler.t_decay_start: 38704906240
+          scheduler.t_max: 43005214720
+          max_duration: 38704906240T
+          stop_at: 36344
+          save_interval_unsharded: 630
+      # phase 2: steps 36,344 -> 40,382 (14.42x -> 16.02x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 38704906240
+          scheduler.t_max: 43005214720
+          max_duration: 43005214720T
+          stop_at: 40382
+          save_interval_unsharded: 630
+  lift-135m-29.6b:
+    paper: Table 2; Table 19; Figure 5
+    size: 135m
+    kind: lift
+    teacher: 135M-29.6B
+    codebook: cb_k1024_q8_t135m27b.npy
+    seeds: [6198, 6199, 6200]
+    branch_from: {run: lift-135m, phase: 1, step: 11343}
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 11,343 -> 25,000 (4.50x -> 9.92x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          scheduler.t_decay_start: 26624000000
+          scheduler.t_max: 29582458880
+          max_duration: 26624000000T
+          stop_at: 25000
+          save_interval_unsharded: 630
+      # phase 2: steps 25,000 -> 27,778 (9.92x -> 11.02x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 26624000000
+          scheduler.t_max: 29582458880
+          max_duration: 29582458880T
+          stop_at: 27778
+          save_interval_unsharded: 630
+  lift-135m-teacher-350m-38.4b:
+    paper: Table 20; Table 21
+    size: 135m
+    kind: lift
+    teacher: 350M-38.4B
+    codebook: cb_k1024_q8_t350m35b.npy
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 11,343 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 12079841280T
+          stop_at: 11343
+          save_interval_unsharded: 630
+      # phase 2: steps 11,343 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  lift-350m:
+    paper: Table 1; Figure 3b; Table 13
+    size: 350m
+    kind: lift
+    teacher: 350M-77.8B
+    codebook: cb_k1024_q8_t350m.npy
+    seeds: [6198, 6199, 6200]
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 0 -> 29,948 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 32
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          scheduler.t_decay_start: 31402754048
+          scheduler.t_max: 34891366400
+          max_duration: 31402754048T
+          stop_at: 29948
+          save_interval_unsharded: 1664
+      # phase 2: steps 29,948 -> 33,275 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 16
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 31402754048
+          scheduler.t_max: 34891366400
+          max_duration: 34891366400T
+          stop_at: 33275
+          save_interval_unsharded: 1664
+  lift-350m-teacher-1b-111.8b:
+    paper: Table 20
+    size: 350m
+    kind: lift
+    teacher: 1B-111.8B
+    codebook: cb_k1024_q8_t1b100b.npy
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 29,948 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 32
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          scheduler.t_decay_start: 31402754048
+          scheduler.t_max: 34891366400
+          max_duration: 31402754048T
+          stop_at: 29948
+          save_interval_unsharded: 1664
+      # phase 2: steps 29,948 -> 33,275 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 16
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 31402754048
+          scheduler.t_max: 34891366400
+          max_duration: 34891366400T
+          stop_at: 33275
+          save_interval_unsharded: 1664
+  lift-1b:
+    paper: Table 1; Figure 3b
+    size: 1b
+    kind: lift
+    teacher: 1B-222.2B
+    codebook: cb_k1024_q8_t1b200b.npy
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 46,080 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 8
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          scheduler.t_decay_start: 96636764160
+          scheduler.t_max: 107374182400
+          max_duration: 96636764160T
+          stop_at: 46080
+          save_interval_unsharded: 2560
+      # phase 2: steps 46,080 -> 51,200 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 4
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 96636764160
+          scheduler.t_max: 107374182400
+          max_duration: 107374182400T
+          stop_at: 51200
+          save_interval_unsharded: 2560
+  lift-1b-teacher-olmo2-7b-701b:
+    paper: Table 20
+    size: 1b
+    kind: lift
+    teacher: OLMo-2-7B-701B
+    codebook: cb_k1024_q8_t7b700b.npy
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 46,080 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 8
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          scheduler.t_decay_start: 96636764160
+          scheduler.t_max: 107374182400
+          max_duration: 96636764160T
+          stop_at: 46080
+          save_interval_unsharded: 2560
+      # phase 2: steps 46,080 -> 51,200 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 4
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 96636764160
+          scheduler.t_max: 107374182400
+          max_duration: 107374182400T
+          stop_at: 51200
+          save_interval_unsharded: 2560
+  lift-1b-teacher-olmo2-1b-4001b:
+    paper: Table 20
+    size: 1b
+    kind: lift
+    teacher: OLMo-2-1B-4001B
+    codebook: cb_k1024_q8_t1b4001b.npy
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 46,080 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 8
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          scheduler.t_decay_start: 96636764160
+          scheduler.t_max: 107374182400
+          max_duration: 96636764160T
+          stop_at: 46080
+          save_interval_unsharded: 2560
+      # phase 2: steps 46,080 -> 51,200 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 4
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 96636764160
+          scheduler.t_max: 107374182400
+          max_duration: 107374182400T
+          stop_at: 51200
+          save_interval_unsharded: 2560
+  transformer-135m:
+    paper: Table 1; Table 2; Table 13
+    note: The token-matched Transformer baseline.
+    size: 135m
+    kind: transformer
+    seeds: [6198, 6199, 6200]
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 0 -> 12,604 (0.00x -> 5.00x Chinchilla, LR anneal from step 11,343)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  transformer-135m-43b:
+    paper: Table 2; Figure 5
+    size: 135m
+    kind: transformer
+    seeds: [6198, 6199, 6200]
+    branch_from:  # per seed; null: from scratch
+      6198: {run: transformer-135m-long, phase: 1, step: 35000}
+      6199: {run: transformer-135m-long, phase: 1, step: 35910}
+      6200: {run: transformer-135m-long, phase: 1, step: 35910}
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 35,000 -> 40,382 (13.89x -> 16.02x Chinchilla, LR anneal from step 36,344)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 38704906240
+          scheduler.t_max: 43005214720
+          max_duration: 43005214720T
+          stop_at: 40382
+          save_interval_unsharded: 630
+  transformer-135m-29.6b:
+    paper: Table 2; Table 19; Figure 5
+    note: Seeds 6199 and 6200; seed 6198 of this baseline is teacher-135m-29.6b.
+    size: 135m
+    kind: transformer
+    seeds: [6199, 6200]
+    branch_from: {run: transformer-135m-long, phase: 1, step: 24570}
+    phases:  # seed 6199's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 24,570 -> 27,778 (9.75x -> 11.02x Chinchilla, LR anneal from step 25,000)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 26624000000
+          scheduler.t_max: 29582458880
+          max_duration: 29582458880T
+          stop_at: 27778
+          save_interval_unsharded: 630
+  transformer-135m-param-matched:
+    paper: Table 22
+    note: A Transformer with a wider MLP, matching LIFT's parameter count.
+    size: 135m
+    kind: transformer
+    seeds: [6198]
+    branch_from: {run: transformer-135m-param-matched-trunk, phase: 1, step: 11340}
+    phases:
+      # phase 1: steps 11,340 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal from step 11,343)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          model.mlp_ratio: 9
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  transformer-135m-compute-matched:
+    paper: Table 1; Table 2; Table 13
+    note: Trained until its FLOPs equal the LIFT run's, teacher forward included.
+    size: 135m
+    kind: transformer
+    seeds: [6198, 6199, 6200]
+    branch_from:  # per seed; null: from scratch
+      6198: {run: transformer-135m-long, phase: 1, step: 16000}
+      6199: null
+      6200: null
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 16,000 -> 18,115 (6.35x -> 7.19x Chinchilla, LR anneal from step 16,304)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 17363107840
+          scheduler.t_max: 19291750400
+          max_duration: 19291750400T
+          stop_at: 18115
+          save_interval_unsharded: 630
+  transformer-135m-43b-compute-matched:
+    paper: Table 2
+    size: 135m
+    kind: transformer
+    seeds: [6198, 6199, 6200]
+    branch_from:  # per seed; null: from scratch
+      6198: {run: transformer-135m-long, phase: 1, step: 50000}
+      6199: {run: transformer-135m-long, phase: 1, step: 50400}
+      6200: {run: transformer-135m-long, phase: 1, step: 50400}
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 50,000 -> 56,691 (19.84x -> 22.49x Chinchilla, LR anneal from step 51,022)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 54336389120
+          scheduler.t_max: 60373647360
+          max_duration: 60373647360T
+          stop_at: 56691
+          save_interval_unsharded: 630
+  transformer-135m-29.6b-compute-matched:
+    paper: Table 2; Table 19
+    size: 135m
+    kind: transformer
+    seeds: [6198, 6199, 6200]
+    branch_from:  # per seed; null: from scratch
+      6198: {run: transformer-135m-long, phase: 1, step: 35000}
+      6199: {run: transformer-135m-long, phase: 1, step: 34650}
+      6200: {run: transformer-135m-long, phase: 1, step: 34650}
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 35,000 -> 38,997 (13.89x -> 15.47x Chinchilla, LR anneal from step 35,097)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 37376901120
+          scheduler.t_max: 41530245120
+          max_duration: 41530245120T
+          stop_at: 38997
+          save_interval_unsharded: 630
+  transformer-135m-param-matched-compute-matched:
+    paper: Table 22
+    size: 135m
+    kind: transformer
+    seeds: [6198]
+    branch_from: {run: transformer-135m-param-matched-trunk, phase: 1, step: 15149}
+    phases:
+      # phase 1: steps 15,149 -> 16,832 (6.01x -> 6.68x Chinchilla, LR anneal)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          model.mlp_ratio: 9
+          scheduler.t_decay_start: 16133079040
+          scheduler.t_max: 17925406720
+          max_duration: 17925406720T
+          stop_at: 16832
+          save_interval_unsharded: 630
+  transformer-350m:
+    paper: Table 1; Table 13
+    size: 350m
+    kind: transformer
+    seeds: [6198, 6199, 6200]
+    branch_from:  # per seed; null: from scratch
+      6198: {run: transformer-350m-long, phase: 1, step: 27000}
+      6199: {run: transformer-350m-trunk, phase: 1, step: 29948}
+      6200: {run: transformer-350m-trunk, phase: 1, step: 29948}
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 27,000 -> 33,275 (4.06x -> 5.00x Chinchilla, LR anneal from step 29,948)
+      - script: plain
+        microbatch: 32
+        env: *alloc_env
+        flags:
+          <<: [*checkpointing, *anneal_shape]
+          fused_loss: true
+          scheduler.t_decay_start: 31402754048
+          scheduler.t_max: 34891366400
+          max_duration: 34891366400T
+          stop_at: 33275
+          save_interval_unsharded: 1000
+    seed_phases:
+      6199: &transformer-350m-seed6199
+        # phase 1: steps 29,948 -> 33,275 (4.50x -> 5.00x Chinchilla, LR anneal)
+        - script: plain
+          microbatch: 32
+          env: *alloc_env
+          flags:
+            <<: [*fast_path, *checkpointing, *anneal_shape]
+            scheduler.t_decay_start: 31402754048
+            scheduler.t_max: 34891366400
+            max_duration: 34891366400T
+            stop_at: 33275
+            save_interval_unsharded: 1664
+      6200: *transformer-350m-seed6199
+  transformer-350m-compute-matched:
+    paper: Table 1; Table 13
+    size: 350m
+    kind: transformer
+    seeds: [6198, 6199, 6200]
+    branch_from:  # per seed; null: from scratch
+      6198: {run: transformer-350m-long, phase: 1, step: 42000}
+      6199: {run: transformer-350m-trunk, phase: 1, step: 29948}
+      6200: {run: transformer-350m-trunk, phase: 1, step: 29948}
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 42,000 -> 47,587 (6.31x -> 7.15x Chinchilla, LR anneal from step 42,828)
+      - script: plain
+        microbatch: 32
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 44908412928
+          scheduler.t_max: 49898586112
+          max_duration: 49898586112T
+          stop_at: 47587
+          save_interval_unsharded: 1664
+  transformer-1b:
+    paper: Table 1
+    size: 1b
+    kind: transformer
+    seeds: [6198]
+    branch_from: {run: transformer-1b-long, phase: 1, step: 40000}
+    phases:
+      # phase 1: steps 40,000 -> 51,200 (3.91x -> 5.00x Chinchilla, LR anneal from step 46,080)
+      - script: plain
+        microbatch: 16
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 96636764160
+          scheduler.t_max: 107374182400
+          max_duration: 107374182400T
+          stop_at: 51200
+          save_interval_unsharded: 2560
+  transformer-1b-compute-matched:
+    paper: Table 1
+    size: 1b
+    kind: transformer
+    seeds: [6198]
+    branch_from: {run: transformer-1b-long, phase: 1, step: 64000}
+    phases:
+      # phase 1: steps 64,000 -> 72,662 (6.25x -> 7.10x Chinchilla, LR anneal from step 65,396)
+      - script: plain
+        microbatch: 16
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 137145352192
+          scheduler.t_max: 152383258624
+          max_duration: 152383258624T
+          stop_at: 72662
+          save_interval_unsharded: 2560
+  distill-135m:
+    paper: Table 1; Table 2; Table 13; Table 21
+    note: Top-k forward-KL distillation from the same teacher, with no LIFT channel; phase 2 is a plain LR anneal.
+    size: 135m
+    kind: distillation
+    teacher: 135M-29.6B
+    seeds: [6198, 6199, 6200]
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 0 -> 11,343 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer]
+          state_config.vsv_input_disable: true
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 12079841280T
+          stop_at: 11343
+          save_interval_unsharded: 630
+      # phase 2: steps 11,343 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  distill-135m-43b:
+    paper: Table 2; Figure 5
+    size: 135m
+    kind: distillation
+    teacher: 135M-29.6B
+    seeds: [6198, 6199, 6200]
+    branch_from: {run: distill-135m-29.6b, phase: 1, step: 25000}
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 25,000 -> 36,344 (9.92x -> 14.42x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer]
+          state_config.vsv_input_disable: true
+          scheduler.t_decay_start: 38704906240
+          scheduler.t_max: 43005214720
+          max_duration: 38704906240T
+          stop_at: 36344
+          save_interval_unsharded: 630
+      # phase 2: steps 36,344 -> 40,382 (14.42x -> 16.02x Chinchilla, LR anneal)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 38704906240
+          scheduler.t_max: 43005214720
+          max_duration: 43005214720T
+          stop_at: 40382
+          save_interval_unsharded: 630
+  distill-135m-tau1:
+    paper: App. D.1 (tuned distillation)
+    note: distill-135m at temperature 1.
+    size: 135m
+    kind: distillation
+    teacher: 135M-29.6B
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 11,343 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer]
+          state_config.vsv_input_disable: true
+          state_config.kd_temperature: 1.0
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 12079841280T
+          stop_at: 11343
+          save_interval_unsharded: 630
+      # phase 2: steps 11,343 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  distill-135m-29.6b:
+    paper: Table 2; Table 19; Figure 5
+    size: 135m
+    kind: distillation
+    teacher: 135M-29.6B
+    seeds: [6198, 6199, 6200]
+    branch_from: {run: distill-135m, phase: 1, step: 11343}
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 11,343 -> 25,000 (4.50x -> 9.92x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer]
+          state_config.vsv_input_disable: true
+          scheduler.t_decay_start: 26624000000
+          scheduler.t_max: 29582458880
+          max_duration: 26624000000T
+          stop_at: 25000
+          save_interval_unsharded: 630
+      # phase 2: steps 25,000 -> 27,778 (9.92x -> 11.02x Chinchilla, LR anneal)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 26624000000
+          scheduler.t_max: 29582458880
+          max_duration: 29582458880T
+          stop_at: 27778
+          save_interval_unsharded: 630
+  distill-135m-full-vocab:
+    paper: App. D.1 (tuned distillation)
+    note: Pure forward KL over the full vocabulary at temperature 1, without the next-token loss, and no LIFT channel.
+    size: 135m
+    kind: distillation
+    teacher: 135M-29.6B
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 12,604 (0.00x -> 5.00x Chinchilla, LR anneal from step 11,343)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          state_config.compile_teacher: true
+          state_config.distill_logits: true
+          state_config.kd_temperature: 1.0
+          state_config.kd_alpha: 0.0
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  distill-135m-teacher-350m-38.4b:
+    paper: Table 21
+    size: 135m
+    kind: distillation
+    teacher: 350M-38.4B
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 11,343 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer]
+          state_config.vsv_input_disable: true
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 12079841280T
+          stop_at: 11343
+          save_interval_unsharded: 630
+      # phase 2: steps 11,343 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  distill-135m-full-vocab-next-token-anneal:
+    paper: App. D.1 (tuned distillation)
+    note: distill-135m-full-vocab at step 11,340, annealed over the last 10% with the next-token loss only (a Transformer run from a distilled checkpoint).
+    size: 135m
+    kind: transformer
+    seeds: [6198]
+    branch_from: {run: distill-135m-full-vocab, phase: 1, step: 11340}
+    phases:
+      # phase 1: steps 11,340 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal from step 11,343)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  distill-350m:
+    paper: Table 1; Table 13
+    size: 350m
+    kind: distillation
+    teacher: 350M-77.8B
+    seeds: [6198, 6199, 6200]
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 0 -> 29,948 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 32
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer]
+          state_config.vsv_input_disable: true
+          scheduler.t_decay_start: 31402754048
+          scheduler.t_max: 34891366400
+          max_duration: 31402754048T
+          stop_at: 29948
+          save_interval_unsharded: 1664
+      # phase 2: steps 29,948 -> 33,275 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: plain
+        microbatch: 32
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 31402754048
+          scheduler.t_max: 34891366400
+          max_duration: 34891366400T
+          stop_at: 33275
+          save_interval_unsharded: 1664
+  distill-1b:
+    paper: Table 1
+    size: 1b
+    kind: distillation
+    teacher: 1B-222.2B
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 46,080 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 8
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer]
+          state_config.vsv_input_disable: true
+          scheduler.t_decay_start: 96636764160
+          scheduler.t_max: 107374182400
+          max_duration: 96636764160T
+          stop_at: 46080
+          save_interval_unsharded: 2560
+      # phase 2: steps 46,080 -> 51,200 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: plain
+        microbatch: 16
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 96636764160
+          scheduler.t_max: 107374182400
+          max_duration: 107374182400T
+          stop_at: 51200
+          save_interval_unsharded: 2560
+  ablation-k1-135m:
+    paper: App. D.2, Figure 7
+    size: 135m
+    kind: lift
+    teacher: 135M-29.6B
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 11,343 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass]
+          state_config.vsv_top_k: 1
+          state_config.vsv_kd_top_k: 1
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 12079841280T
+          stop_at: 11343
+          save_interval_unsharded: 630
+      # phase 2: steps 11,343 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask]
+          state_config.vsv_top_k: 1
+          state_config.vsv_kd_top_k: 1
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  ablation-k16-135m:
+    paper: App. D.2, Figure 7
+    size: 135m
+    kind: lift
+    teacher: 135M-29.6B
+    codebook: cb_k16_q8_t135m27b.npy
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 11,343 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          state_config.vsv_top_k: 16
+          state_config.vsv_kd_top_k: 16
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 12079841280T
+          stop_at: 11343
+          save_interval_unsharded: 630
+      # phase 2: steps 11,343 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_top_k: 16
+          state_config.vsv_kd_top_k: 16
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  ablation-k128-135m:
+    paper: App. D.2, Figure 7
+    size: 135m
+    kind: lift
+    teacher: 135M-29.6B
+    codebook: cb_k128_q8_t135m27b.npy
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 11,343 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          state_config.vsv_top_k: 128
+          state_config.vsv_kd_top_k: 128
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 12079841280T
+          stop_at: 11343
+          save_interval_unsharded: 630
+      # phase 2: steps 11,343 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_top_k: 128
+          state_config.vsv_kd_top_k: 128
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  ablation-k2048-135m:
+    paper: App. D.2, Figure 7
+    size: 135m
+    kind: lift
+    teacher: 135M-29.6B
+    codebook: cb_k2048_q8_t135m27b.npy
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 11,343 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          state_config.vsv_top_k: 2048
+          state_config.vsv_kd_top_k: 2048
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 12079841280T
+          stop_at: 11343
+          save_interval_unsharded: 630
+      # phase 2: steps 11,343 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_top_k: 2048
+          state_config.vsv_kd_top_k: 2048
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  ablation-no-teacher-135m:
+    paper: App. D.1, Figure 6
+    note: The student is its own teacher from step 0; no teacher model is loaded. Seed 6198 branches from ablation-no-teacher-43b-135m's trunk at step 11,340, before which the two schedules are identical.
+    size: 135m
+    kind: lift
+    seeds: [6198, 6199, 6200]
+    branch_from:  # per seed; null: from scratch
+      6198: {run: ablation-no-teacher-43b-135m, phase: 1, step: 11340}
+      6199: null
+      6200: null
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 11,340 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal from step 11,343)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask]
+          state_config.vsv_kd_lambda: 0.0
+          state_config.vsv_self_teacher: true
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+    seed_phases:
+      6199: &ablation-no-teacher-135m-seed6199
+        # phase 1: steps 0 -> 11,340 (0.00x -> 4.50x Chinchilla, constant LR)
+        - script: lift
+          microbatch: 26
+          env: *alloc_env
+          flags:
+            <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask]
+            state_config.vsv_kd_lambda: 0.0
+            state_config.vsv_dummy_pass_probs: 0,1
+            state_config.vsv_self_teacher: true
+            scheduler.t_decay_start: 38704906240
+            scheduler.t_max: 43005214720
+            max_duration: 38704906240T
+            stop_at: 11340
+            save_interval_unsharded: 630
+        # phase 2: steps 11,340 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal from step 11,343)
+        - script: lift
+          microbatch: 13
+          env: *alloc_env
+          flags:
+            <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask]
+            state_config.vsv_kd_lambda: 0.0
+            state_config.vsv_self_teacher: true
+            scheduler.t_decay_start: 12079841280
+            scheduler.t_max: 13422755840
+            max_duration: 13422755840T
+            stop_at: 12604
+            save_interval_unsharded: 630
+      6200: *ablation-no-teacher-135m-seed6199
+  ablation-adaptation-only-135m:
+    paper: App. D.3
+    note: transformer-135m at step 11,340 (the end of LIFT's trunk, to within 3 steps), given a freshly initialized LIFT channel (scripts/graft_plain_into_lift.py), then the adaptation phase with no teacher.
+    size: 135m
+    kind: lift
+    seeds: [6198]
+    branch_from: {run: transformer-135m, phase: 1, step: 11340, graft: true}
+    phases:
+      # phase 1: steps 11,340 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal from step 11,343)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask]
+          state_config.vsv_kd_lambda: 0.0
+          state_config.vsv_self_teacher: true
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  ablation-teacher-input-only-135m:
+    paper: App. D.1, Figure 6
+    note: "LIFT with lambda=0 throughout: the teacher's states are inputs, never targets."
+    size: 135m
+    kind: lift
+    teacher: 135M-29.6B
+    codebook: cb_k1024_q8_t135m27b.npy
+    seeds: [6198, 6199, 6200]
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 0 -> 11,343 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 12079841280T
+          stop_at: 11343
+          save_interval_unsharded: 630
+      # phase 2: steps 11,343 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  ablation-no-adaptation-1b:
+    paper: App. D.3
+    note: lift-1b's last 10% as a teacher-fed LR anneal, without the adaptation phase.
+    size: 1b
+    kind: lift
+    teacher: 1B-222.2B
+    codebook: cb_k1024_q8_t1b200b.npy
+    seeds: [6198]
+    branch_from: {run: lift-1b, phase: 1, step: 46080}
+    phases:
+      # phase 1: steps 46,080 -> 51,200 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 8
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          scheduler.t_decay_start: 96636764160
+          scheduler.t_max: 107374182400
+          max_duration: 107374182400T
+          stop_at: 51200
+          save_interval_unsharded: 2560
+  ablation-adaptation-5pct-1b:
+    paper: App. D.3
+    note: The adaptation phase over the last 5% only, branched from ablation-no-adaptation-1b.
+    size: 1b
+    kind: lift
+    teacher: 1B-222.2B
+    codebook: cb_k1024_q8_t1b200b.npy
+    seeds: [6198]
+    branch_from: {run: ablation-no-adaptation-1b, phase: 1, step: 48640}
+    phases:
+      # phase 1: steps 48,640 -> 51,200 (4.75x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 4
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 96636764160
+          scheduler.t_max: 107374182400
+          max_duration: 107374182400T
+          stop_at: 51200
+          save_interval_unsharded: 2560
+  ablation-adaptation-only-1b:
+    paper: App. D.3
+    note: transformer-1b at step 46,080 (the end of LIFT's trunk), given a freshly initialized LIFT channel (scripts/graft_plain_into_lift.py), then the adaptation phase with no teacher.
+    size: 1b
+    kind: lift
+    seeds: [6198]
+    branch_from: {run: transformer-1b, phase: 1, step: 46080, graft: true}
+    phases:
+      # phase 1: steps 46,080 -> 51,200 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 4
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask]
+          state_config.vsv_kd_lambda: 0.0
+          state_config.vsv_self_teacher: true
+          scheduler.t_decay_start: 96636764160
+          scheduler.t_max: 107374182400
+          max_duration: 107374182400T
+          stop_at: 51200
+          save_interval_unsharded: 2560
+  teacher-135m-29.6b:
+    paper: teacher of the 135M runs; Table 19 (teacher row); Table 20
+    size: 135m
+    kind: teacher
+    seeds: [6198]
+    branch_from: {run: transformer-135m-long, phase: 1, step: 25000}
+    phases:
+      # phase 1: steps 25,000 -> 27,778 (9.92x -> 11.02x Chinchilla, LR anneal)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 26624000000
+          scheduler.t_max: 29582458880
+          max_duration: 29582458880T
+          stop_at: 27778
+          save_interval_unsharded: 630
+  teacher-350m-38.4b:
+    paper: teacher; Table 20; Table 21
+    size: 350m
+    kind: teacher
+    seeds: [6198]
+    branch_from: {run: transformer-350m-long, phase: 1, step: 33000}
+    phases:
+      # phase 1: steps 33,000 -> 36,667 (4.96x -> 5.51x Chinchilla, LR anneal)
+      - script: plain
+        microbatch: 32
+        env: *alloc_env
+        flags:
+          <<: [*checkpointing, *anneal_shape]
+          fused_loss: true
+          scheduler.t_decay_start: 34603008000
+          scheduler.t_max: 38448136192
+          max_duration: 38448136192T
+          stop_at: 36667
+          save_interval_unsharded: 3000
+  teacher-350m-77.8b:
+    paper: teacher of the 350M runs; Table 20
+    size: 350m
+    kind: teacher
+    seeds: [6198]
+    branch_from: {run: transformer-350m-long, phase: 1, step: 66757}
+    phases:
+      # phase 1: steps 66,757 -> 74,174 (10.03x -> 11.15x Chinchilla, LR anneal)
+      - script: plain
+        microbatch: 32
+        env: *alloc_env
+        flags:
+          <<: [*checkpointing, *anneal_shape]
+          fused_loss: true
+          scheduler.t_decay_start: 69999788032
+          scheduler.t_max: 77777076224
+          max_duration: 77777076224T
+          stop_at: 74174
+          save_interval_unsharded: 3000
+  teacher-1b-111.8b:
+    paper: teacher; Table 20
+    size: 1b
+    kind: teacher
+    seeds: [6198]
+    branch_from: {run: transformer-1b-long, phase: 1, step: 48000}
+    phases:
+      # phase 1: steps 48,000 -> 53,333 (4.69x -> 5.21x Chinchilla, LR anneal)
+      - script: plain
+        microbatch: 16
+        env: *alloc_env
+        flags:
+          <<: [*checkpointing, *anneal_shape]
+          fused_loss: true
+          scheduler.t_decay_start: 100663296000
+          scheduler.t_max: 111847407616
+          max_duration: 111847407616T
+          stop_at: 53333
+          save_interval_unsharded: 8000
+  teacher-1b-222.2b:
+    paper: teacher of the 1B runs; Table 20
+    size: 1b
+    kind: teacher
+    seeds: [6198]
+    branch_from: {run: transformer-1b-long, phase: 1, step: 95367}
+    phases:
+      # phase 1: steps 95,367 -> 105,963 (9.31x -> 10.35x Chinchilla, LR anneal)
+      - script: plain
+        microbatch: 16
+        env: *alloc_env
+        flags:
+          <<: [*checkpointing, *anneal_shape]
+          fused_loss: true
+          scheduler.t_decay_start: 199999094784
+          scheduler.t_max: 222220517376
+          max_duration: 222220517376T
+          stop_at: 105963
+          save_interval_unsharded: 8000
+  lift-135m-teacher-135m-6.7b:
+    paper: not in the paper
+    size: 135m
+    kind: lift
+    teacher: 135M-6.7B
+    codebook: cb_k1024_q8_t135m27b.npy
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 11,343 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 12079841280T
+          stop_at: 11343
+          save_interval_unsharded: 630
+      # phase 2: steps 11,343 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  lift-135m-teacher-135m-13.4b:
+    paper: not in the paper
+    size: 135m
+    kind: lift
+    teacher: 135M-13.4B
+    codebook: cb_k1024_q8_t135m27b.npy
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 11,343 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 12079841280T
+          stop_at: 11343
+          save_interval_unsharded: 630
+      # phase 2: steps 11,343 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  lift-135m-43b-teacher-dropped:
+    paper: not in the paper
+    note: lift-135m-29.6b's trunk at step 15,120, continued with the student as its own teacher.
+    size: 135m
+    kind: lift
+    seeds: [6198]
+    branch_from: {run: lift-135m-29.6b, phase: 1, step: 15120}
+    phases:
+      # phase 1: steps 15,120 -> 25,000 (6.00x -> 9.92x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask]
+          state_config.vsv_kd_lambda: 0.0
+          state_config.vsv_dummy_pass_probs: 0,1
+          state_config.vsv_self_teacher: true
+          scheduler.t_decay_start: 38704906240
+          scheduler.t_max: 43005214720
+          max_duration: 26624000000T
+          stop_at: 25000
+          save_interval_unsharded: 630
+      # phase 2: steps 25,000 -> 36,344 (9.92x -> 14.42x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask]
+          state_config.vsv_kd_lambda: 0.0
+          state_config.vsv_dummy_pass_probs: 0,1
+          state_config.vsv_self_teacher: true
+          scheduler.t_decay_start: 38704906240
+          scheduler.t_max: 43005214720
+          max_duration: 38704906240T
+          stop_at: 36344
+          save_interval_unsharded: 630
+      # phase 3: steps 36,344 -> 40,382 (14.42x -> 16.02x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask]
+          state_config.vsv_kd_lambda: 0.0
+          state_config.vsv_self_teacher: true
+          scheduler.t_decay_start: 38704906240
+          scheduler.t_max: 43005214720
+          max_duration: 43005214720T
+          stop_at: 40382
+          save_interval_unsharded: 630
+  lift-350m-teacher-135m-29.6b:
+    paper: not in the paper
+    size: 350m
+    kind: lift
+    teacher: 135M-29.6B
+    codebook: cb_k1024_q8_t135m27b.npy
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 29,948 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 32
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *trunk_one_pass, *codebook_8bit]
+          scheduler.t_decay_start: 31402754048
+          scheduler.t_max: 34891366400
+          max_duration: 31402754048T
+          stop_at: 29948
+          save_interval_unsharded: 1664
+      # phase 2: steps 29,948 -> 33,275 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 16
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          scheduler.t_decay_start: 31402754048
+          scheduler.t_max: 34891366400
+          max_duration: 34891366400T
+          stop_at: 33275
+          save_interval_unsharded: 1664
+  ablation-no-teacher-43b-135m:
+    paper: not in the paper
+    note: The student is its own teacher from step 0, at the 43B budget. Seed 6198 of ablation-no-teacher-135m branches from its trunk.
+    size: 135m
+    kind: lift
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 36,344 (0.00x -> 14.42x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask]
+          state_config.vsv_kd_lambda: 0.0
+          state_config.vsv_dummy_pass_probs: 0,1
+          state_config.vsv_self_teacher: true
+          scheduler.t_decay_start: 38704906240
+          scheduler.t_max: 43005214720
+          max_duration: 38704906240T
+          stop_at: 36344
+          save_interval_unsharded: 630
+      # phase 2: steps 36,344 -> 40,382 (14.42x -> 16.02x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask]
+          state_config.vsv_kd_lambda: 0.0
+          state_config.vsv_self_teacher: true
+          scheduler.t_decay_start: 38704906240
+          scheduler.t_max: 43005214720
+          max_duration: 43005214720T
+          stop_at: 40382
+          save_interval_unsharded: 630
+  ablation-adaptation-4pass-135m:
+    paper: not in the paper
+    note: lift-135m's adaptation phase with four passes instead of three.
+    size: 135m
+    kind: lift
+    teacher: 135M-29.6B
+    codebook: cb_k1024_q8_t135m27b.npy
+    seeds: [6198]
+    branch_from: {run: lift-135m, phase: 1, step: 11343}
+    phases:
+      # phase 1: steps 11,343 -> 12,604 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 13
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask, *codebook_8bit]
+          state_config.vsv_kd_lambda: 0.0
+          state_config.vsv_dummy_pass_probs: 0,0,0.5,0.5
+          scheduler.t_decay_start: 12079841280
+          scheduler.t_max: 13422755840
+          max_duration: 13422755840T
+          stop_at: 12604
+          save_interval_unsharded: 630
+  ablation-no-teacher-350m:
+    paper: not in the paper
+    note: The student is its own teacher from step 0; no teacher model is loaded.
+    size: 350m
+    kind: lift
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 29,948 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: lift
+        microbatch: 32
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask]
+          state_config.vsv_kd_lambda: 0.0
+          state_config.vsv_dummy_pass_probs: 0,1
+          state_config.vsv_self_teacher: true
+          scheduler.t_decay_start: 31402754048
+          scheduler.t_max: 34891366400
+          max_duration: 31402754048T
+          stop_at: 29948
+          save_interval_unsharded: 1664
+      # phase 2: steps 29,948 -> 33,275 (4.50x -> 5.00x Chinchilla, LR anneal)
+      - script: lift
+        microbatch: 16
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape, *lift_channel, *kd_regularizer, *prefix_dummy, *adaptation_remask]
+          state_config.vsv_kd_lambda: 0.0
+          state_config.vsv_self_teacher: true
+          scheduler.t_decay_start: 31402754048
+          scheduler.t_max: 34891366400
+          max_duration: 34891366400T
+          stop_at: 33275
+          save_interval_unsharded: 1664
+  transformer-135m-long:
+    paper: none (a branch source for other runs)
+    note: "A branch source. Seed 6198: open-ended (constant LR); the teacher and the longer seed-6198 baselines branch from it, the last at step 50,000, so it can be stopped there. Seeds 6199 and 6200: a separate trunk from transformer-135m-compute-matched's step 15,750, which their longer baselines branch from."
+    size: 135m
+    kind: transformer
+    seeds: [6198, 6199, 6200]
+    branch_from:  # per seed; null: from scratch
+      6198: null
+      6199: {run: transformer-135m-compute-matched, phase: 1, step: 15750}
+      6200: {run: transformer-135m-compute-matched, phase: 1, step: 15750}
+    phases:  # seed 6198's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 0 -> 77,948 (0.00x -> 30.92x Chinchilla)
+      - script: plain
+        microbatch: 52
+        env: *alloc_env
+        flags:
+          <<: [*fast_path]
+          save_num_checkpoints_to_keep: 2
+          max_duration: 83e9T
+          save_interval_unsharded: 1000
+    seed_phases:
+      6199: &transformer-135m-long-seed6199
+        # phase 1: steps 15,750 -> 50,400 (6.25x -> 20.00x Chinchilla, constant LR)
+        - script: plain
+          microbatch: 26
+          env: *alloc_env
+          flags:
+            <<: [*fast_path, *checkpointing, *anneal_shape]
+            scheduler.t_decay_start: 54336389120
+            scheduler.t_max: 60373647360
+            max_duration: 53673984000T
+            stop_at: 50400
+            save_interval_unsharded: 630
+      6200: *transformer-135m-long-seed6199
+  transformer-135m-param-matched-trunk:
+    paper: none (a branch source for other runs)
+    note: A branch source for the two parameter-matched Transformers.
+    size: 135m
+    kind: transformer
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 15,149 (0.00x -> 6.01x Chinchilla, constant LR)
+      - script: plain
+        microbatch: 26
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          model.mlp_ratio: 9
+          scheduler.t_decay_start: 16133079040
+          scheduler.t_max: 17925406720
+          max_duration: 16133079040T
+          stop_at: 15149
+          save_interval_unsharded: 630
+  transformer-350m-long:
+    paper: none (a branch source for other runs)
+    note: 'A branch source: the 350M Transformer trunk the teachers and the seed-6198 baselines branch from.'
+    size: 350m
+    kind: transformer
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 66,757 (0.00x -> 10.03x Chinchilla)
+      - script: plain
+        microbatch: 32
+        env: *alloc_env
+        flags:
+          <<: [*checkpointing]
+          fused_loss: true
+          max_duration: 69999788032T
+          stop_at: 66757
+          save_interval_unsharded: 3000
+  transformer-350m-trunk:
+    paper: none (a branch source for other runs)
+    note: "A branch source: the 350M Transformer trunk of seeds 6199 and 6200 (seed 6198's runs branch from transformer-350m-long)."
+    size: 350m
+    kind: transformer
+    seeds: [6199, 6200]
+    phases:  # seed 6199's; seed_phases lists the seeds whose phases differ
+      # phase 1: steps 0 -> 29,948 (0.00x -> 4.50x Chinchilla, constant LR)
+      - script: plain
+        microbatch: 32
+        env: *alloc_env
+        flags:
+          <<: [*fast_path, *checkpointing, *anneal_shape]
+          scheduler.t_decay_start: 31402754048
+          scheduler.t_max: 34891366400
+          max_duration: 31402754048T
+          stop_at: 29948
+          save_interval_unsharded: 1664
+  transformer-1b-long:
+    paper: none (a branch source for other runs)
+    note: 'A branch source: the 1B Transformer trunk the teachers and the baselines branch from.'
+    size: 1b
+    kind: transformer
+    seeds: [6198]
+    phases:
+      # phase 1: steps 0 -> 95,367 (0.00x -> 9.31x Chinchilla)
+      - script: plain
+        microbatch: 16
+        env: *alloc_env
+        flags:
+          <<: [*checkpointing]
+          fused_loss: true
+          max_duration: 199999094784T
+          stop_at: 95367
+          save_interval_unsharded: 8000

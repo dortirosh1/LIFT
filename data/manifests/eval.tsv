@@ -1,0 +1,3 @@
+# path (relative to $LIFT_DATA)	bytes	md5	url
+eval/c4_en_val.npy	3979564	8d0186d0997d48733bacef4bc36e4cbd	http://olmo-data.org/eval-data/perplexity/v3_small_dolma2-tokenizer/c4_en/val/part-0-00000.npy
+eval/wikitext_103_val.npy	999288	da1ce6d4b37bd4ee17c0eb48ca87208a	http://olmo-data.org/eval-data/perplexity/v3_small_dolma2-tokenizer/wikitext_103/val/part-0-00000.npy

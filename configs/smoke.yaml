@@ -1,0 +1,109 @@
+# Smoke config: the 135M architecture on the smoke data file (scripts/download_data.sh smoke),
+# 20 steps of 8 sequences, compile off, no evaluators, one GPU. Data paths are rooted at $LIFT_DATA.
+# Use it with any 135M run: python scripts/launch.py lift-135m --config configs/smoke.yaml --gpus 1 ...
+run_name: lift-smoke
+seed: 6198
+dry_run: false
+wandb: null
+model:
+  d_model: 1024
+  n_heads: 8
+  n_layers: 8
+  mlp_ratio: 8
+  weight_tying: true
+  alibi: false
+  rope: true
+  rope_theta: 500000
+  flash_attention: false
+  attention_dropout: 0.0
+  include_bias: false
+  block_type: sequential
+  layer_norm_type: rms
+  layer_norm_with_affine: true
+  layer_norm_eps: 1e-6
+  bias_for_layer_norm: false
+  attention_layer_norm: true
+  attention_layer_norm_with_affine: true
+  norm_after: true
+  activation_type: swiglu
+  residual_dropout: 0.0
+  embedding_dropout: 0.0
+  max_sequence_length: 1024
+  vocab_size: 100278
+  embedding_size: 100352
+  eos_token_id: 100257
+  pad_token_id: 100277
+  init_device: meta
+  init_fn: normal
+  init_std: 0.02
+  init_cutoff_factor: 3
+softmax_auxiliary_loss: true
+auxiliary_loss_multiplier: 1e-5
+fused_loss: false
+compile: null
+optimizer:
+  name: adamw
+  learning_rate: 0.0006
+  weight_decay: 0.1
+  eps: 1e-8
+  decay_norm_and_bias: true
+  decay_embeddings: false
+  betas:
+  - 0.9
+  - 0.95
+  metrics_log_interval: 1
+scheduler:
+  name: warmup_stable_decay
+  units: tokens
+  t_warmup: 40960
+  t_decay_start: null
+  t_max: null
+  alpha_f: 0.0
+  warmup_min_lr: 0.0
+tokenizer:
+  identifier: tokenizers/allenai_dolma2.json
+  truncate_direction: right
+save_folder: runs/${run_name}
+save_overwrite: false
+save_interval: 100000
+save_interval_ephemeral: null
+extra_save_steps: []
+save_num_checkpoints_to_keep: 5
+sharded_checkpointer: olmo_core
+save_interval_unsharded: 20
+save_num_unsharded_checkpoints_to_keep: -1
+load_path: null
+max_duration: 20
+global_train_batch_size: 8
+device_train_microbatch_size: 4
+precision: amp_bf16
+activation_checkpointing: null
+fsdp:
+  wrapping_strategy: null
+  sharding_strategy: SHARD_GRAD_OP
+  precision: mixed
+max_grad_norm: 1.0
+max_grad_norm_ratio: null
+speed_monitor:
+  window_size: 1
+gen1_gc_interval: 10
+eval_interval: 100000
+eval_subset_num_batches: -1
+device_eval_batch_size: ${device_train_microbatch_size}
+evaluators: []
+data:
+  pad_direction: right
+  num_workers: 0
+  drop_last: true
+  pin_memory: false
+  prefetch_factor: 8
+  persistent_workers: false
+  memmap_dtype: uint32
+  timeout: 0
+  instance_filter:
+    repetition_max_period: 13
+    repetition_min_period: 1
+    repetition_max_count: 32
+  paths:
+  - ${oc.env:LIFT_DATA}/preprocessed/proof-pile-2/v0_decontaminated/arxiv/train/allenai/dolma2-tokenizer/part-08-00000.npy
+console_log_interval: 1

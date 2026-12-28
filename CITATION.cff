@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use this code or the models, please cite the paper."
+title: "LIFT: Latent Information Feedback Transformers"
+repository-code: "https://github.com/dortirosh1/LIFT"
+license: Apache-2.0
+authors:
+  - family-names: Tirosh
+    given-names: Dor
+  - family-names: Amos
+    given-names: Ido
+  - family-names: Geva
+    given-names: Mor
+preferred-citation:
+  type: conference-paper
+  title: "Pretraining Latent Information Feedback Transformers with Teacher Supervision"
+  authors:
+    - family-names: Tirosh
+      given-names: Dor
+    - family-names: Amos
+      given-names: Ido
+    - family-names: Geva
+      given-names: Mor
+  collection-title: "International Conference on Learning Representations (ICLR)"
+  year: 2027
+  url: "https://arxiv.org/abs/2609.38149"

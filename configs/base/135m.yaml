@@ -1,0 +1,178 @@
+# LIFT 135M base config. Data paths are rooted at $LIFT_DATA; scripts/launch.py adds the run's flags.
+run_name: lift-135m
+seed: 6198
+dry_run: false
+
+wandb:
+  name: ${run_name}
+  project: lift
+  entity: null
+  group: null
+
+model:
+  d_model: 1024
+  n_heads: 8
+  n_layers: 8
+  mlp_ratio: 8
+  weight_tying: true
+  alibi: false
+  rope: true
+  rope_theta: 500000
+  flash_attention: false
+  attention_dropout: 0.0
+  include_bias: false
+  block_type: sequential
+  layer_norm_type: rms
+  layer_norm_with_affine: true
+  layer_norm_eps: 1e-6
+  bias_for_layer_norm: false
+  attention_layer_norm: true
+  attention_layer_norm_with_affine: true
+  norm_after: true
+  activation_type: swiglu
+  residual_dropout: 0.0
+  embedding_dropout: 0.0
+  max_sequence_length: 1024
+  vocab_size: 100278
+  embedding_size: 100352
+  eos_token_id: 100257
+  pad_token_id: 100277
+  init_device: meta
+  init_fn: normal
+  init_std: 0.02
+  init_cutoff_factor: 3
+
+softmax_auxiliary_loss: true
+auxiliary_loss_multiplier: 1e-5
+fused_loss: false
+compile: null
+
+optimizer:
+  name: adamw
+  learning_rate: 0.0006
+  weight_decay: 0.1
+  eps: 1e-8
+  decay_norm_and_bias: true
+  decay_embeddings: false
+  betas:
+  - 0.9
+  - 0.95
+  metrics_log_interval: 1
+
+scheduler:
+  name: warmup_stable_decay
+  units: tokens
+  t_warmup: 2097152000
+  t_decay_start: null
+  t_max: null
+  alpha_f: 0.0
+  warmup_min_lr: 0.0
+
+tokenizer:
+  identifier: tokenizers/allenai_dolma2.json
+  truncate_direction: right
+
+save_folder: runs/${run_name}
+save_overwrite: false
+save_interval: 500
+save_interval_ephemeral: 500
+extra_save_steps:
+- 5
+- 300
+save_num_checkpoints_to_keep: 5
+sharded_checkpointer: olmo_core
+save_interval_unsharded: 1000
+save_num_unsharded_checkpoints_to_keep: -1
+load_path: null
+
+max_duration: 40e9T
+global_train_batch_size: 1040
+device_train_microbatch_size: 80
+precision: amp_bf16
+activation_checkpointing: true
+
+fsdp:
+  wrapping_strategy: null
+  sharding_strategy: SHARD_GRAD_OP
+  precision: mixed
+
+max_grad_norm: 1.0
+max_grad_norm_ratio: null
+
+speed_monitor:
+  window_size: 1
+
+gen1_gc_interval: 10
+
+eval_interval: 1000
+eval_subset_num_batches: -1
+device_eval_batch_size: ${device_train_microbatch_size}
+
+evaluators:
+  - label: lm-validation
+    type: lm
+    device_eval_batch_size: 4
+    subset_num_batches: 50
+    data:
+      num_workers: 0
+      drop_last: true
+      memmap_dtype: uint32
+      datasets:
+        c4_en-validation:
+          - ${oc.env:LIFT_DATA}/eval/c4_en_val.npy
+        wikitext_103-validation:
+          - ${oc.env:LIFT_DATA}/eval/wikitext_103_val.npy
+
+  - label: piqa
+    type: downstream
+  - label: hellaswag
+    type: downstream
+  - label: winogrande
+    type: downstream
+  - label: arc_easy
+    type: downstream
+  - label: arc_challenge
+    type: downstream
+  - label: boolq
+    type: downstream
+
+data:
+  pad_direction: right
+  num_workers: 0
+  drop_last: true
+  pin_memory: false
+  prefetch_factor: 8
+  persistent_workers: false
+  memmap_dtype: uint32
+  timeout: 0
+  instance_filter:
+    repetition_max_period: 13
+    repetition_min_period: 1
+    repetition_max_count: 32
+  paths:
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-112-00002.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-114-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-118-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-120-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-122-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-124-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-126-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-128-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-130-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-132-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-134-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-136-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-138-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-140-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-142-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-144-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-148-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/dclm/text_openhermes_reddit_eli5_vs_rw_v2_bigram_200k_train/allenai/dolma2-tokenizer/part-150-00001.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/olmo-mix/danyh-compiled-v1_7/documents/wiki/allenai/dolma2-tokenizer/part-0-00000.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/pes2o/allenai/dolma2-tokenizer/part-17-00000.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/proof-pile-2/v0_decontaminated/algebraic-stack/train/allenai/dolma2-tokenizer/part-08-00000.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/proof-pile-2/v0_decontaminated/arxiv/train/allenai/dolma2-tokenizer/part-10-00000.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/proof-pile-2/v0_decontaminated/open-web-math/train/allenai/dolma2-tokenizer/part-00-00000.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/starcoder/v1-decon-100_to_20k-2star-top_token_030/allenai/dolma2-tokenizer/part-020-00000.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/starcoder/v1-decon-100_to_20k-2star-top_token_030/allenai/dolma2-tokenizer/part-050-00000.npy
+  - ${oc.env:LIFT_DATA}/preprocessed/starcoder/v1-decon-100_to_20k-2star-top_token_030/allenai/dolma2-tokenizer/part-060-00000.npy
