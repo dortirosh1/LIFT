@@ -3,9 +3,9 @@
 Official code for **"Pretraining Latent Information Feedback Transformers with Teacher Supervision"**
 by Dor Tirosh, Ido Amos and Mor Geva.
 
-**📄 [Paper](https://arxiv.org/abs/2609.38149) · 🤗 [Models](https://huggingface.co/dorti) · 𝕏 [Thread](https://x.com/TiroshDor/status/2115854588687552759)**
+**📄 [Paper](https://openreview.net/forum?id=gv7mtzOYrY) · 🤗 [Models](https://huggingface.co/dorti) · 𝕏 [Thread](https://x.com/TiroshDor/status/2115854588687552759)**
 
-<!-- video: drag lift_video.mp4 into the GitHub editor on this line -->
+<a href="https://x.com/TiroshDor/status/2115854588687552759"><img src="assets/video_preview.jpg" alt="LIFT video: watch on X" width="720"></a>
 
 ## What is LIFT?
 
@@ -162,7 +162,7 @@ python s5/plot.py        # Figure 2
   author    = {Tirosh, Dor and Amos, Ido and Geva, Mor},
   booktitle = {International Conference on Learning Representations (ICLR)},
   year      = {2027},
-  url       = {https://arxiv.org/abs/2609.38149}
+  url       = {https://openreview.net/forum?id=gv7mtzOYrY}
 }
 ```
 
