@@ -283,8 +283,18 @@ def main() -> int:
                     subprocess.run(c, check=True)
             if p["load"] is not None and not Path(p["load"]).exists():
                 sys.exit(f"{p['load']} does not exist: run the phase or run it branches from first")
-            subprocess.run(resolve_torchrun(p["cmd"]), check=True, cwd=ROOT, env={**os.environ, **p["env"]})
+            cmd = resume_from_latest(p["cmd"], p["final"].parent)
+            subprocess.run(resolve_torchrun(cmd), check=True, cwd=ROOT, env={**os.environ, **p["env"]})
     return 0
+
+
+def resume_from_latest(cmd: list[str], out: Path) -> list[str]:
+    """An interrupted phase continues from its latest unsharded checkpoint (trainer state included)."""
+    latest = out / "latest-unsharded"
+    if not latest.exists():
+        return cmd
+    print(f"resuming from {latest.resolve()}")
+    return [c for c in cmd if not c.startswith("--load_path=")] + [f"--load_path={latest.resolve()}"]
 
 
 def resolve_torchrun(cmd: list[str]) -> list[str]:
