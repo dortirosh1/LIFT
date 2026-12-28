@@ -27,6 +27,7 @@ dependencies = [
     "importlib_resources",
     "wandb==0.23.0",
     "datasets==3.6.0",
+    "pyarrow==22.0.0",
     "scikit-learn==1.7.2",
     "msgspec==0.20.0",
     "smashed[remote]==0.21.5",

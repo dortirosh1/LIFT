@@ -1,6 +1,7 @@
 # Smoke config: the 135M architecture on the smoke data file (scripts/download_data.sh smoke),
 # 20 steps of 8 sequences, compile off, no evaluators, one GPU. Data paths are rooted at $LIFT_DATA.
-# Use it with any 135M run: python scripts/launch.py lift-135m --config configs/smoke.yaml --gpus 1 ...
+# Use it with any 135M run (--set stop_at=20 overrides the run's own length):
+#   python scripts/launch.py lift-135m --phase 1 --config configs/smoke.yaml --gpus 1 --set stop_at=20
 run_name: lift-smoke
 seed: 6198
 dry_run: false

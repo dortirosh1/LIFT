@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+
 def _transformers_matches_the_guarded_layout() -> bool:
     """The guard targets transformers' import of torchao.prototype.safetensors.safetensors_utils
     (transformers 4.57). Later releases import a different module, which the guard does not see."""
@@ -75,6 +76,7 @@ def _run(body: str) -> subprocess.CompletedProcess:
     )
 
 
+@pytest.mark.skipif(not _torchao_available(), reason="needs torchao")
 def test_broken_torchao_really_breaks_transformers():
     """The simulation is faithful: without the guard, the container's exact error appears.
 

@@ -16,6 +16,7 @@ either interpreter.
 
 """
 
+import importlib.util
 import sys
 
 import pytest
@@ -23,6 +24,8 @@ import torch
 
 
 import olmo.train as olmo_train
+
+needs_flash_attn = pytest.mark.skipif(importlib.util.find_spec("flash_attn") is None, reason="needs flash-attn")
 
 
 class _BlockFlashAttn:
@@ -47,6 +50,7 @@ def _with_flash_attn_blocked(fn):
         sys.modules.update(cached)
 
 
+@needs_flash_attn
 def test_loader_resolves_a_kernel_in_this_env():
     """Whichever interpreter runs this, the fused loss must be available."""
     kernel, version = olmo_train._load_flash_triton_cross_entropy()
@@ -58,6 +62,7 @@ def test_loader_resolves_a_kernel_in_this_env():
     )
 
 
+@needs_flash_attn
 def test_rocm_fallback_finds_the_shipped_kernel():
     """With the package import blocked and torch claiming ROCm, the by-path load must succeed.
 
@@ -88,6 +93,7 @@ def test_non_rocm_never_takes_the_rocm_fallback():
     assert version == ""
 
 
+@needs_flash_attn
 def test_fused_loss_fn_signature_is_unchanged():
     """The trainer calls this positionally-then-by-keyword at four sites; pin the contract."""
     import inspect

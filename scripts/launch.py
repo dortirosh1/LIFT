@@ -16,9 +16,10 @@ from first. The teacher is downloaded from the Hugging Face Hub into the local c
 starts; --teacher PATH uses a local checkpoint instead (for example one trained with this script).
 Training data is read from $LIFT_DATA (scripts/download_data.sh).
 
---config and --set exist for testing: --config replaces the base config (configs/smoke.yaml is a 20-step
-135M config) and --set KEY=VALUE replaces a flag (or, for KEY=null, a whole config section) after the
-registry's flags.
+--config and --set exist for testing: --config replaces the base config and --set KEY=VALUE replaces a
+flag (or, for KEY=null, a whole config section) after the registry's flags. The registry's flags still
+set the run's length, so a 20-step smoke run is
+    python scripts/launch.py lift-135m --phase 1 --config configs/smoke.yaml --gpus 1 --set stop_at=20
 """
 
 from __future__ import annotations
