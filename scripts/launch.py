@@ -89,17 +89,25 @@ def pick_microbatch(want: int, global_batch: int, gpus: int) -> int:
     return next(mb for mb in range(min(want, per_gpu), 0, -1) if per_gpu % mb == 0)
 
 
-def hub_teacher(hub: dict, fetch: bool) -> str:
-    """The local directory of a Hub teacher; downloads it into the Hugging Face cache when `fetch`."""
+def hub_teacher(hub: dict, fetch: bool) -> dict[str, str]:
+    """The state_config flags of a Hub teacher, downloading it into the Hugging Face cache when `fetch`.
+
+    Our teachers (a subfolder of a repo) are passed as their local directory. A whole-repo teacher (the
+    OLMo 2 checkpoints) is passed as name + revision and loaded through transformers, as in the paper.
+    """
     sub = hub.get("subfolder")
+    if not sub:
+        if fetch:
+            from huggingface_hub import snapshot_download
+
+            snapshot_download(repo_id=hub["repo"], revision=hub["revision"])
+        return {"state_config.teacher_model_name": hub["repo"], "state_config.teacher_revision": hub["revision"]}
     if not fetch:
-        return f"hub://{hub['repo']}@{hub['revision']}" + (f"/{sub}" if sub else "")
+        return {"state_config.teacher_model_name": f"hub://{hub['repo']}@{hub['revision']}/{sub}"}
     from huggingface_hub import snapshot_download
 
-    path = snapshot_download(
-        repo_id=hub["repo"], revision=hub["revision"], allow_patterns=[f"{sub}/*"] if sub else None
-    )
-    return str(Path(path) / sub) if sub else path
+    path = snapshot_download(repo_id=hub["repo"], revision=hub["revision"], allow_patterns=[f"{sub}/*"])
+    return {"state_config.teacher_model_name": str(Path(path) / sub)}
 
 
 def apply_sets(flags: dict, sets: list[str]) -> dict:
@@ -178,9 +186,10 @@ def build_phase(
     args.update({"save_folder": str(out), "save_overwrite": "true", "seed": str(seed)})
     if ph["script"] == "lift":
         if run.get("teacher"):
-            args["state_config.teacher_model_name"] = teacher or hub_teacher(
-                reg["teachers"][run["teacher"]]["hub"], fetch
-            )
+            if teacher:
+                args["state_config.teacher_model_name"] = teacher
+            else:
+                args.update(hub_teacher(reg["teachers"][run["teacher"]]["hub"], fetch))
         if run.get("codebook"):
             args["state_config.vsv_quant_codebook"] = str(ROOT / "codebooks" / run["codebook"])
     args.update(flags)

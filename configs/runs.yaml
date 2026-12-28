@@ -1303,7 +1303,7 @@ runs:
           stop_at: 105963
           save_interval_unsharded: 8000
   lift-135m-teacher-135m-6.7b:
-    paper: not in the paper
+    paper: not reported in the paper; released as dorti/LIFT-paper-models/135M/teacher-135M-6.7B
     size: 135m
     kind: lift
     teacher: 135M-6.7B
@@ -1334,7 +1334,7 @@ runs:
           stop_at: 12604
           save_interval_unsharded: 630
   lift-135m-teacher-135m-13.4b:
-    paper: not in the paper
+    paper: not reported in the paper; released as dorti/LIFT-paper-models/135M/teacher-135M-13.4B
     size: 135m
     kind: lift
     teacher: 135M-13.4B
@@ -1365,7 +1365,7 @@ runs:
           stop_at: 12604
           save_interval_unsharded: 630
   lift-135m-43b-teacher-dropped:
-    paper: not in the paper
+    paper: not reported in the paper; released as dorti/LIFT-paper-models/135M/past-teacher-budget/43.0B-teacher-dropped-at-16B
     note: lift-135m-29.6b's trunk at step 15,120, continued with the student as its own teacher.
     size: 135m
     kind: lift
@@ -1414,7 +1414,7 @@ runs:
           stop_at: 40382
           save_interval_unsharded: 630
   lift-350m-teacher-135m-29.6b:
-    paper: not in the paper
+    paper: not reported in the paper; released as dorti/LIFT-paper-models/350M/teacher-135M-weaker
     size: 350m
     kind: lift
     teacher: 135M-29.6B
@@ -1445,7 +1445,7 @@ runs:
           stop_at: 33275
           save_interval_unsharded: 1664
   ablation-no-teacher-43b-135m:
-    paper: not in the paper
+    paper: not reported in the paper; released as dorti/LIFT-paper-models/135M/past-teacher-budget/43.0B-no-teacher
     note: The student is its own teacher from step 0, at the 43B budget. Seed 6198 of ablation-no-teacher-135m branches from its trunk.
     size: 135m
     kind: lift
@@ -1479,7 +1479,7 @@ runs:
           stop_at: 40382
           save_interval_unsharded: 630
   ablation-adaptation-4pass-135m:
-    paper: not in the paper
+    paper: not reported in the paper; released as dorti/LIFT-paper-models/135M/adaptation-2-3-passes
     note: lift-135m's adaptation phase with four passes instead of three.
     size: 135m
     kind: lift
@@ -1502,7 +1502,7 @@ runs:
           stop_at: 12604
           save_interval_unsharded: 630
   ablation-no-teacher-350m:
-    paper: not in the paper
+    paper: not reported in the paper; released as dorti/LIFT-paper-models/350M/ablation-no-teacher
     note: The student is its own teacher from step 0; no teacher model is loaded.
     size: 350m
     kind: lift
