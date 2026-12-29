@@ -66,6 +66,7 @@ print(tok.decode(out[0], skip_special_tokens=True))
 git clone https://github.com/dortirosh1/LIFT.git && cd LIFT
 conda create -n lift python=3.11 -y && conda activate lift
 pip install -e .
+pip install psutil ninja packaging wheel             # flash-attn's build tools
 pip install flash-attn==2.8.3 --no-build-isolation   # the 350M and 1B configs use FlashAttention
 
 # Only for downstream evaluation. OLMES goes in with --no-deps: its own pins would replace this repository's olmo package
@@ -127,6 +128,7 @@ python evaluation/ppl.py --model runs/lift-135m/seed6198/phase2/latest-unsharded
 ```
 
 Runs log to W&B (project `lift`); `WANDB_MODE=offline` keeps the logs local.
+Rerunning the command of an interrupted phase resumes it from its latest checkpoint.
 `--gpus` and `--mb` adapt a run to your hardware; the global batch stays fixed. `--seed 6199` and `--seed 6200`
 give the seed replicates. `--teacher PATH` uses a teacher you trained yourself (e.g. `launch.py teacher-135m-29.6b`).
 To continue from our checkpoints instead, see

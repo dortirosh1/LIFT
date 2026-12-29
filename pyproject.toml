@@ -54,12 +54,14 @@ eval = [
     "cloudpickle==3.1.2",
     "smart-open==7.5.0",
     "tenacity==9.1.4",
+    "pygsheets==2.0.6",
+    "setuptools==80.9.0",  # alpaca-eval imports pkg_resources
 ]
 dev = ["ruff==0.14.7", "pytest"]
 
 [project.urls]
 Homepage = "https://github.com/dortirosh1/LIFT"
-Paper = "https://arxiv.org/abs/2609.38149"
+Paper = "https://openreview.net/forum?id=gv7mtzOYrY"
 
 [tool.setuptools]
 include-package-data = true
